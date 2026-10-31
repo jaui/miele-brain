@@ -23,7 +23,10 @@ void loop() {
   }
 }
 
-void spiWrite(int value, int bytes) {
+void spiWrite(uint32_t value, size_t bytes) {
+  if (bytes > sizeof(value)) {
+    return;
+  }
   // take the SS pin low to select the chip:
   digitalWrite(slaveSelectPin, LOW);
   delay(1);

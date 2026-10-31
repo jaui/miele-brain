@@ -114,7 +114,10 @@ public:
             return;
         }
         _buffer = (_buffer << 1) + _data.digital_read();
-        _bits++;
+        // Saturate at an invalid length so a noisy frame cannot wrap to 8/24.
+        if (_bits < 25) {
+            _bits++;
+        }
     }
 
     uint32_t getDisplayReg() const {

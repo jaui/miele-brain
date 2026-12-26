@@ -2,3 +2,5 @@
 .pio*/
 /miele-novotronic/
 secrets.yaml
+__pycache__/
+/test_miele.exe

@@ -1,13 +1,17 @@
 esphome:
   name: miele-novotronic
-  platform: ESP8266
-  board: d1_mini
-  includes:
-    - miele-brain/MotorolaLedDriverSniffer.h
+  min_version: 2026.12.2
+  build_flags: -O2
   platformio_options:
-    build_flags: -O2
     board_build.f_cpu: 160000000L
 
+esp8266:
+  board: d1_mini
+
+external_components:
+  - source:
+      type: local
+      path: miele-brain/components
 
 wifi:
   networks:
@@ -18,29 +22,34 @@ wifi:
 
 mqtt:
   broker: mqtt.local
+  # If the broker requires a login, add mqtt_user and mqtt_pass to secrets.yaml:
+  # username: !secret mqtt_user
+  # password: !secret mqtt_pass
 
+# Sends the log over MQTT (topic miele-novotronic/debug), not over the serial port:
 # logger:
+#   baud_rate: 0
 
 text_sensor:
-- platform: template
-  name: Time Left
-  update_interval: 7d
-  id: miele_time
-  icon: "mdi:washing-machine"
+- platform: miele_novotronic
+  # Wiring, these are the defaults:
+  # data_pin: D5
+  # clock_pin: D6
+  # left_select_pin: D2
+  # right_select_pin: D1
 
-- platform: template
-  name: State
-  update_interval: 7d
-  id: miele_state
-  icon: "mdi:washing-machine"
+  # Report "Offline" if the display bus was silent for this long. Measure first, see README.md.
+  # bus_timeout: 10min
 
-- platform: custom
-  lambda: |-
-    auto sniffer = new MotorolaLedDriverSniffer(miele_time, miele_state);
-    App.register_component(sniffer);
-    return {sniffer};
-  text_sensors:
-    id: sniffer
+  time_left:
+    name: Time Left
+    id: miele_time
+  state:
+    name: State
+    id: miele_state
+  start_delay:
+    name: Start Delay
+    id: miele_start_delay
 
 status_led:
   pin:

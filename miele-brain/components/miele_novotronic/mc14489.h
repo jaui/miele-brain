@@ -2,6 +2,7 @@
 
 // Receiver for the serial frames of two MC14489 LED drivers. No ESPHome dependency, see miele-brain/tests.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -91,30 +92,36 @@ private:
     uint8_t _bits = 0;
 };
 
+// The registers that are needed for decoding. The control register of the right chip is not: until it arrives, the
+// chip counts as switched on.
+enum Register {
+    LEFT_DISPLAY,
+    LEFT_CTRL,
+    RIGHT_DISPLAY,
+    REGISTER_COUNT,
+};
+
 // What the main loop sees of the bus.
 struct BusSnapshot {
     uint32_t leftDisplay = 0, rightDisplay = 0;
     uint8_t leftCtrl = 0, rightCtrl = 0;
+    // Confirmed frames, to detect a silent bus.
+    std::array<uint32_t, REGISTER_COUNT> frames = {};
     // Everything needed for a correct message has been received.
     bool complete = false;
-    // Confirmed frames per chip, to detect a silent bus.
-    uint32_t leftFrames = 0, rightFrames = 0;
 };
 
 inline BusSnapshot takeSnapshot(const MC14489& left, const MC14489& right) {
     BusSnapshot bus;
     // Read the counters before the values: a counter above 0 means that the value is valid.
-    const uint32_t leftDisplay = left.display.confirmed(), leftCtrl = left.ctrl.confirmed();
-    const uint32_t rightDisplay = right.display.confirmed(), rightCtrl = right.ctrl.confirmed();
+    bus.frames = {{left.display.confirmed(), left.ctrl.confirmed(), right.display.confirmed()}};
+    const bool hasRightCtrl = right.ctrl.confirmed() > 0;
 
-    bus.complete = leftDisplay > 0 && leftCtrl > 0 && rightDisplay > 0;
-    bus.leftFrames = leftDisplay + leftCtrl;
-    bus.rightFrames = rightDisplay + rightCtrl;
+    bus.complete = bus.frames[LEFT_DISPLAY] > 0 && bus.frames[LEFT_CTRL] > 0 && bus.frames[RIGHT_DISPLAY] > 0;
     bus.leftDisplay = left.display.value();
     bus.leftCtrl = left.ctrl.value();
     bus.rightDisplay = right.display.value();
-    // Not needed for decoding, so do not wait for it: until it arrives, the right chip counts as switched on.
-    bus.rightCtrl = rightCtrl > 0 ? right.ctrl.value() : 1;
+    bus.rightCtrl = hasRightCtrl ? right.ctrl.value() : 1;
     return bus;
 }
 

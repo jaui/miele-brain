@@ -22,10 +22,6 @@ struct Panel {
         return displayOn == other.displayOn && digits == other.digits && leds == other.leds &&
             centrifuge == other.centrifuge;
     }
-
-    bool isBlank() const {
-        return !displayOn || digits == std::array<char, 3>{{' ', ' ', ' '}};
-    }
 };
 
 enum Led : uint32_t {
@@ -33,7 +29,7 @@ enum Led : uint32_t {
     LED_SHORT = 0x40,
     LED_WATER_PLUS = 0x80,
     LED_PRE_WASH = 0x100,
-    // LED_SOAK = 0x200, not reported
+    // 0x200 is probably "Soak". Not verified and not reported, see README.md.
     LED_DELAYED_START = 0x800,
     LED_SUMMER = 0x010000,
     LED_ALL = LED_PROGRESS | LED_SHORT | LED_WATER_PLUS | LED_PRE_WASH | LED_DELAYED_START | LED_SUMMER,
@@ -68,22 +64,23 @@ inline Panel decodePanel(const BusSnapshot& bus) {
     return panel;
 }
 
-// Shows blinking LEDs and digits as permanently lit: whatever goes dark is kept for `holdMs`.
+// Shows blinking LEDs and digits as permanently lit: whatever goes dark is kept for `holdMs`. The dashes of a fault
+// are also kept if something else is shown instead, so that a fault alternating with the time is a fault.
 class BlinkFilter {
 public:
     Panel apply(const Panel& now, uint32_t nowMs, uint32_t holdMs) {
         Panel result = now;
 
-        if (!now.isBlank()) {
-            _display = now;
-            _displaySeen = nowMs;
-            _displayHeld = true;
-        } else if (_displayHeld && nowMs - _displaySeen < holdMs) {
-            result.displayOn = _display.displayOn;
-            result.digits = _display.digits;
-        } else {
-            _displayHeld = false;
+        for (size_t i = 0; i < _digits.size(); ++i) {
+            const char digit = now.digits[i];
+            const bool keep = digit != _digits[i] && (digit == ' ' || _digits[i] == '-');
+            if (!keep || nowMs - _digitSeen[i] >= holdMs) {
+                _digits[i] = digit;
+                _digitSeen[i] = nowMs;
+            }
+            result.displayOn |= _digits[i] != ' ';
         }
+        result.digits = _digits;
 
         if (now.centrifuge != 0) {
             _centrifuge = now.centrifuge;
@@ -109,9 +106,8 @@ public:
     }
 
 private:
-    Panel _display;
-    uint32_t _displaySeen = 0;
-    bool _displayHeld = false;
+    std::array<char, 3> _digits = {{' ', ' ', ' '}};
+    std::array<uint32_t, 3> _digitSeen = {};
 
     uint8_t _centrifuge = 0;
     uint32_t _centrifugeSeen = 0;
@@ -208,75 +204,89 @@ inline std::string formatState(const Panel& panel) {
     return str;
 }
 
-// Lets a text through once it has not changed for a while.
+// Lets a value through once it has not changed for a while. If it keeps changing, the current one is let through
+// after five times that long, so that an old value does not stay forever.
+template <typename T>
 class Debouncer {
 public:
-    void set(std::string text, uint32_t nowMs) {
-        if (!_hasCandidate || text != _candidate) {
-            _candidate = std::move(text);
-            _since = nowMs;
-            _hasCandidate = true;
+    void set(T value, uint32_t nowMs) {
+        if (_hasCandidate && value == _candidate) {
+            return;
+        }
+        _candidate = std::move(value);
+        _hasCandidate = true;
+        _since = nowMs;
+        if (_settled) {
+            _settled = false;
+            _unsettledSince = nowMs;
         }
     }
 
-    // True if there is a new text to publish.
+    // True if there is a new value to publish.
     bool poll(uint32_t nowMs, uint32_t debounceMs) {
-        if (!_hasCandidate || (_hasPublished && _candidate == _published) || nowMs - _since < debounceMs) {
+        if (nowMs - _since >= debounceMs) {
+            _settled = true;
+        }
+        if (!_hasCandidate || (_hasPublished && _candidate == _published) ||
+            (!_settled && nowMs - _unsettledSince < 5 * debounceMs)) {
             return false;
         }
         _published = _candidate;
         _hasPublished = true;
+        _unsettledSince = nowMs;
         return true;
     }
 
-    const std::string& published() const {
+    // As of the last poll()
+    bool settled() const {
+        return _settled;
+    }
+    const T& published() const {
         return _published;
     }
 
 private:
-    std::string _candidate, _published;
-    uint32_t _since = 0;
-    bool _hasCandidate = false, _hasPublished = false;
+    T _candidate = T(), _published = T();
+    uint32_t _since = 0, _unsettledSince = 0;
+    bool _hasCandidate = false, _hasPublished = false, _settled = true;
 };
 
-// Measures how long a chip has not confirmed any frame. Starts with the first frame.
+// Measures how long a register has not been confirmed.
 class GapTimer {
 public:
     void update(uint32_t frames, uint32_t nowMs) {
-        if (frames != _frames) {
-            if (_frames == 0) {
-                _lastMs = nowMs;
-            }
-            measure(nowMs);
-            _frames = frames;
+        if (!_started) {
+            _started = true;
             _lastMs = nowMs;
-            _current = 0;
-        } else if (_frames != 0) {
-            measure(nowMs);
         }
-    }
-
-    // Both in ms
-    uint32_t current() const {
-        return _current;
-    }
-    uint32_t longest() const {
-        return _longest;
-    }
-
-private:
-    uint32_t _frames = 0, _lastMs = 0, _current = 0, _longest = 0;
-
-    void measure(uint32_t nowMs) {
         const uint32_t gap = nowMs - _lastMs;
         // Never shrink within one gap, so that a millis() overflow does not end it.
         if (gap > _current) {
             _current = gap;
         }
-        if (_current > _longest) {
+        // The time before the first frame is not a pause between frames.
+        if (_frames != 0 && _current > _longest) {
             _longest = _current;
         }
+        if (frames != _frames) {
+            _frames = frames;
+            _lastMs = nowMs;
+            _current = 0;
+        }
     }
+
+    // In ms, since the last frame or, without any frame, since the first update()
+    uint32_t current() const {
+        return _current;
+    }
+    // In ms, between two frames
+    uint32_t longest() const {
+        return _longest;
+    }
+
+private:
+    bool _started = false;
+    uint32_t _frames = 0, _lastMs = 0, _current = 0, _longest = 0;
 };
 
 enum Output {
@@ -300,15 +310,11 @@ public:
     // Calls publish(Output, const std::string&) for every text that has changed.
     template <typename Publish>
     void update(const BusSnapshot& bus, uint32_t nowMs, Publish publish) {
-        _leftGap.update(bus.leftFrames, nowMs);
-        _rightGap.update(bus.rightFrames, nowMs);
-
-        if (!bus.complete) {
-            return;
+        bool silent = false;
+        for (size_t i = 0; i < _gaps.size(); ++i) {
+            _gaps[i].update(bus.frames[i], nowMs);
+            silent |= _busTimeoutMs != 0 && _gaps[i].current() >= _busTimeoutMs;
         }
-
-        const bool silent = _busTimeoutMs != 0 &&
-            (_leftGap.current() >= _busTimeoutMs || _rightGap.current() >= _busTimeoutMs);
         if (silent) {
             if (!_silent) {
                 set("Offline", " ", " ", nowMs);
@@ -317,40 +323,48 @@ public:
             _silent = true;
             return;
         }
+        if (!bus.complete) {
+            return;
+        }
 
-        const Panel panel = _blinkFilter.apply(decodePanel(bus), nowMs, holdMs());
-        // Only build the texts if something has changed.
-        if (!_hasPanel || _silent || !(panel == _panel)) {
-            _panel = panel;
-            _hasPanel = true;
-            _silent = false;
+        // When the display changes, its registers do not arrive at the same moment. The blink filter must not hold
+        // on to a mixture of old and new ones, so it only gets to see settled panels.
+        _settledPanel.set(decodePanel(bus), nowMs);
+        if (_settledPanel.poll(nowMs, SETTLE_MS) || _settledPanel.settled()) {
+            const Panel panel = _blinkFilter.apply(_settledPanel.published(), nowMs, holdMs());
+            // Only build the texts if something has changed.
+            if (!_hasPanel || _silent || !(panel == _panel)) {
+                _panel = panel;
+                _hasPanel = true;
+                _silent = false;
 
-            const bool waiting = isWaitingForStart(panel);
-            const std::string time = formatTime(panel);
-            set(formatState(panel), waiting ? " " : time, waiting ? time : " ", nowMs);
+                const bool waiting = isWaitingForStart(panel);
+                const std::string time = formatTime(panel);
+                set(formatState(panel), waiting ? " " : time, waiting ? time : " ", nowMs);
+            }
         }
         flush(nowMs, _debounceMs, publish);
     }
 
-    const GapTimer& leftGap() const {
-        return _leftGap;
-    }
-    const GapTimer& rightGap() const {
-        return _rightGap;
+    const GapTimer& gap(Register reg) const {
+        return _gaps[reg];
     }
 
 private:
+    static constexpr uint32_t SETTLE_MS = 100;
+
     uint32_t _debounceMs = 2000;
     uint32_t _busTimeoutMs = 0;
 
-    GapTimer _leftGap, _rightGap;
+    std::array<GapTimer, REGISTER_COUNT> _gaps;
     bool _silent = false;
 
+    Debouncer<Panel> _settledPanel;
     BlinkFilter _blinkFilter;
     Panel _panel;
     bool _hasPanel = false;
 
-    std::array<Debouncer, OUTPUT_COUNT> _outputs;
+    std::array<Debouncer<std::string>, OUTPUT_COUNT> _outputs;
 
     // Shorter than the debounce time. When the LEDs change from one program step to the next, both appear lit
     // for this long, and that must not be published.

@@ -62,9 +62,11 @@ void MieleNovotronic::logBus(const BusSnapshot& bus, uint32_t nowMs) {
     }
     if (nowMs - _gapLoggedMs >= 60000) {
         _gapLoggedMs = nowMs;
-        ESP_LOGI(TAG, "Longest pause of the bus so far: left %" PRIu32 " ms, right %" PRIu32 " ms (frames: %" PRIu32
-            ", %" PRIu32 ")", _reporter.leftGap().longest(), _reporter.rightGap().longest(), bus.leftFrames,
-            bus.rightFrames);
+        ESP_LOGI(TAG, "Longest pause of the bus so far: left display %" PRIu32 " ms, left ctrl %" PRIu32
+            " ms, right display %" PRIu32 " ms (frames: %" PRIu32 ", %" PRIu32 ", %" PRIu32 ")",
+            _reporter.gap(LEFT_DISPLAY).longest(), _reporter.gap(LEFT_CTRL).longest(),
+            _reporter.gap(RIGHT_DISPLAY).longest(), bus.frames[LEFT_DISPLAY], bus.frames[LEFT_CTRL],
+            bus.frames[RIGHT_DISPLAY]);
     }
 }
 

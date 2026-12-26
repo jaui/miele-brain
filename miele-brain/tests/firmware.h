@@ -4,6 +4,7 @@
 
 #include "../components/miele_novotronic/miele_display.h"
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,12 @@ struct Firmware {
 
     uint32_t acceptedFrames(Chip chip) const {
         return chips[chip].display.confirmed() + chips[chip].ctrl.confirmed();
+    }
+
+    uint32_t longestPause(Chip chip) const {
+        using namespace esphome::miele_novotronic;
+        return chip == LEFT ? std::max(reporter.gap(LEFT_DISPLAY).longest(), reporter.gap(LEFT_CTRL).longest())
+                            : reporter.gap(RIGHT_DISPLAY).longest();
     }
 
     uint8_t ctrl(Chip chip) const {

@@ -2,6 +2,7 @@
 
 #include "firmware.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace sketch {
@@ -43,10 +44,14 @@ struct Bus {
 };
 
 static const Bus WASHING = {1, 0x541, 1, 0x042000};
+static const Bus FAULT = {0x4f, 0xddd, 1, 0x042000};
+
+enum Lost { LEFT_CTRL_LOST = 1, LEFT_DISPLAY_LOST = 2, RIGHT_CTRL_LOST = 4, RIGHT_DISPLAY_LOST = 8 };
 
 struct Rig : Firmware {
     uint32_t now = 0;
     bool displayFirst = false;
+    int lost = 0; // Lost flags: one clock is missing in these frames
 
     explicit Rig(uint32_t start = 0) : now(start) {}
 
@@ -58,8 +63,10 @@ struct Rig : Firmware {
 
     // One frame, followed by one pass of the main loop.
     void frame(Chip chip, uint32_t value, int count) {
+        const int ctrlLost = chip == LEFT ? LEFT_CTRL_LOST : RIGHT_CTRL_LOST;
+        const bool isLost = lost & (count == 8 ? ctrlLost : ctrlLost << 1);
         chipSelect(chip, false);
-        bits(value, count);
+        bits(value, isLost ? count - 1 : count);
         chipSelect(chip, true);
         idle(5);
     }
@@ -118,6 +125,22 @@ static void testStart() {
         expect("time", r.time, {"1h 45m"});
         expect("state", r.state, {"Washing, Ø 1400"});
     }
+    testName = "right display register missing";
+    {
+        Rig r;
+        r.lost = RIGHT_DISPLAY_LOST;
+        r.send(WASHING, 60000);
+        expect("state", r.state, {});
+    }
+    testName = "right control register missing";
+    {
+        Rig r;
+        r.setBusTimeout(60000);
+        r.lost = RIGHT_CTRL_LOST;
+        r.send(WASHING, 200000);
+        expect("time", r.time, {"1h 45m"});
+        expect("state", r.state, {"Washing, Ø 1400"});
+    }
     testName = "J: start within a frame";
     {
         Rig r;
@@ -151,6 +174,9 @@ static void testTexts() {
         {"G: two program LEDs", {1, 0x541, 1, 0x042001}, "1h 45m", "Washing, Pumping, Ø 1400"},
         {"P: right chip off", {1, 0x541, 0, 0x042000}, "1h 45m", "Ready"},
         {"no digits", {0x43, 0x001, 1, 0x002000}, " ", "Washing"},
+        {"letter as the last digit", {1, 0xA41, 1, 0x002000}, " ", "Washing"},
+        {"delayed start LED during a program step", {1, 0x541, 1, 0x002800}, "1h 45m", "Washing"},
+        {"delayed start LED during a fault", {0x4f, 0xddd, 1, 0x000800}, "---", "Fault"},
     };
     for (auto& c : cases) {
         testName = c.name;
@@ -159,6 +185,14 @@ static void testTexts() {
         expect("time", r.time, {c.time});
         expect("state", r.state, {c.state});
     }
+
+    testName = "characters of the digits";
+    std::string hex, special;
+    for (uint8_t i = 0; i < 16; ++i) {
+        hex += esphome::miele_novotronic::decodeBank(i, false);
+        special += esphome::miele_novotronic::decodeBank(i, true);
+    }
+    report(hex == "0123456789ABCDEF" && special == " cHhJLnoPrUuy-=o", hex + special);
 
     testName = "G/H: never an empty text";
     for (uint32_t bank4 = 0; bank4 < 16; ++bank4) {
@@ -173,7 +207,6 @@ static void testTexts() {
 // Both registers of the left chip change, but not at the same moment.
 static void testTransitions() {
     const Bus oneHour = {1, 0x001, 1, 0x042000}, minutes = {0x43, 0x950, 1, 0x042000};
-    const Bus fault = {0x4f, 0xddd, 1, 0x042000};
 
     for (bool displayFirst : {false, true}) {
         testName = displayFirst ? "L2: 1h 00m to 59 min, display first" : "L1: 1h 00m to 59 min, ctrl first";
@@ -190,7 +223,7 @@ static void testTransitions() {
             Rig r;
             r.displayFirst = displayFirst;
             r.send(WASHING, 5000);
-            r.send(fault, 5000);
+            r.send(FAULT, 5000);
             r.send(WASHING, 5000);
             expect("time", r.time, {"1h 45m", "---", "1h 45m"});
             expect("state", r.state, {"Washing, Ø 1400", "Fault, Ø 1400", "Washing, Ø 1400"});
@@ -271,6 +304,114 @@ static void testBlinking() {
     }
 }
 
+// Between two phases the registers of the left chip do not match for a moment.
+static void testChangeWhileBlinking() {
+    const Bus blank = {0x4f, 0x000, 1, 0x042000}, next = {1, 0x441, 1, 0x042000};
+    for (bool displayFirst : {false, true}) {
+        for (uint32_t half : {260, 500, 1000}) {
+            testName = "time changes while the digits are blinking";
+            Rig r;
+            r.displayFirst = displayFirst;
+            for (int i = 0; i < 20; ++i) {
+                r.send(i % 2 ? blank : WASHING, half);
+            }
+            for (int i = 0; i < 4000; i += 2 * half) {
+                r.send(next, half);
+                r.send(blank, half);
+            }
+            expect("time", r.time, {"1h 45m", "1h 44m"});
+            expect("state", r.state, {"Washing, Ø 1400"});
+        }
+    }
+    testName = "a LED that never stops flickering does not hide a change";
+    {
+        Rig r;
+        r.send(WASHING, 5000);
+        for (int i = 0; i < 60; ++i) {
+            r.send({1, 0x441, 1, i % 2 ? 0x042000u : 0x042040u}, 80);
+        }
+        expect("time", r.time, {"1h 45m", "1h 44m"});
+        expect("state", r.state, {"Washing, Ø 1400", "Washing, Ø 1400, Short"});
+    }
+}
+
+// The panel changes faster than the debounce time.
+static void testAlternating() {
+    for (uint32_t half : {500, 1000, 1900}) {
+        testName = "fault alternating with the time";
+        Rig r;
+        r.send(WASHING, 5000);
+        for (int i = 0; i < 100; ++i) {
+            r.send(i % 2 ? WASHING : FAULT, half);
+        }
+        expect("time", r.time, {"1h 45m", "---"});
+        expect("state", r.state, {"Washing, Ø 1400", "Fault, Ø 1400"});
+        r.send(WASHING, 4000);
+        expect("time", r.time, {"1h 45m", "---", "1h 45m"});
+        expect("state", r.state, {"Washing, Ø 1400", "Fault, Ø 1400", "Washing, Ø 1400"});
+    }
+    testName = "only the hour is blinking";
+    for (uint32_t half : {500, 1000}) {
+        Rig r;
+        r.send(WASHING, 5000);
+        for (int i = 0; i < 100; ++i) {
+            r.send(i % 2 ? Bus{1, 0x441, 1, 0x042000} : Bus{0x43, 0x440, 1, 0x042000}, half);
+        }
+        expect("time", r.time, {"1h 45m", "1h 44m"});
+    }
+    testName = "two texts alternating without an end";
+    for (uint32_t start : {0u, 0u - 60000u}) {
+        Rig r(start);
+        r.send(WASHING, 5000);
+        for (int i = 0; i < 9; ++i) {
+            r.send({1, 0x541, 1, i % 2 ? 0x024000u : 0x084000u}, 1000);
+        }
+        expect("state", r.state, {"Washing, Ø 1400"});
+        for (int i = 0; i < 291; ++i) {
+            r.send({1, 0x541, 1, i % 2 ? 0x084000u : 0x024000u}, 1000);
+            if (i == 2) {
+                report(r.state.size() == 2 && r.state[1].find("Rinsing") == 0, "old state kept");
+            }
+        }
+        report(r.state.size() <= 31, "more than one message in 10 s: " + join(r.state));
+        r.send({1, 0x541, 1, 0x048000}, 4000);
+        report(r.state.back() == "Paused Rinse, Ø 1400", "last state is " + r.state.back());
+    }
+    testName = "short flashes of a LED";
+    {
+        Rig r;
+        r.send(WASHING, 5000);
+        for (int i = 0; i < 100; ++i) {
+            r.send({1, 0x541, 1, 0x048000}, 400);
+            r.send({1, 0x541, 1, 0x040000}, 2300);
+        }
+        report(r.state.size() > 1 && r.state.size() <= 28, "state is " + join(r.state));
+        report(std::count(r.state.begin(), r.state.end(), "Paused Rinse, Ø 1400") > 0, "LED not reported");
+    }
+    testName = "a LED flickers while the program step changes";
+    {
+        Rig r;
+        r.send(WASHING, 5000);
+        r.send({1, 0x541, 1, 0x046000}, 300);
+        for (int i = 0; i < 6; ++i) {
+            r.send({1, 0x541, 1, i % 2 ? 0x044040u : 0x044000u}, 80);
+        }
+        r.send({1, 0x541, 1, 0x044000}, 5000);
+        expect("state", r.state, {"Washing, Ø 1400", "Rinsing, Ø 1400"});
+    }
+    testName = "program steps overlapping or with a gap";
+    for (uint32_t both : {0, 100, 400}) {
+        for (uint32_t dark : {0, 100, 400, 1000, 3000}) {
+            Rig r;
+            r.send(WASHING, 5000);
+            r.send({1, 0x541, 1, 0x046000}, both);
+            r.send({1, 0x541, 1, 0x040000}, dark);
+            r.send({1, 0x541, 1, 0x044000}, 15000);
+            expect("state", r.state, {"Washing, Ø 1400", "Rinsing, Ø 1400"});
+        }
+    }
+}
+
 static void testDelayedStart() {
     testName = "M: delayed start";
     Rig r;
@@ -283,6 +424,19 @@ static void testDelayedStart() {
 }
 
 static void testNoise() {
+    testName = "a value has to arrive three times in a row";
+    {
+        Rig r;
+        for (int i = 0; i < 100; ++i) {
+            r.frame(LEFT, 0x43, 8);
+            r.frame(LEFT, 0x43, 8);
+            r.frame(LEFT, 0x01, 8);
+        }
+        report(r.acceptedFrames(LEFT) == 0, "accepted earlier");
+        r.frame(LEFT, 0x01, 8);
+        r.frame(LEFT, 0x01, 8);
+        report(r.acceptedFrames(LEFT) == 1 && r.ctrl(LEFT) == 0x01, "not accepted");
+    }
     testName = "F: one bad frame and two spikes on chip select";
     {
         Rig r;
@@ -344,7 +498,7 @@ static void testBusTimeout() {
         r.idle(3600 * 1000);
         expect("time", r.time, {"1h 45m", " "});
         expect("state", r.state, {"Washing, Ø 1400", "Offline"});
-        report(r.reporter.leftGap().longest() > 3600 * 1000u, "gap not measured");
+        report(r.longestPause(LEFT) > 3600 * 1000u, "gap not measured");
 
         // A single frame may be noise.
         r.frame(LEFT, 0x123456, 24);
@@ -371,7 +525,77 @@ static void testBusTimeout() {
         r.setBusTimeout(1000);
         r.send(WASHING, 600000);
         expect("state", r.state, {"Washing, Ø 1400"});
-        report(r.reporter.rightGap().longest() <= 20, "wrong gap");
+        report(r.longestPause(RIGHT) <= 20, "wrong gap");
+    }
+    testName = "silent since the start, monitoring on";
+    for (uint32_t start : {0u, 0u - 30000u}) {
+        Rig r(start);
+        r.setBusTimeout(60000);
+        r.idle(59000);
+        expect("state", r.state, {});
+        r.idle(3600 * 1000);
+        expect("time", r.time, {" "});
+        expect("state", r.state, {"Offline"});
+
+        r.send(WASHING, 5000);
+        expect("time", r.time, {" ", "1h 45m"});
+        expect("state", r.state, {"Offline", "Washing, Ø 1400"});
+        report(r.longestPause(LEFT) <= 20 && r.longestPause(RIGHT) <= 20, "time before the first frame in the log");
+    }
+    testName = "one chip silent since the start, monitoring on";
+    for (int lost : {LEFT_CTRL_LOST | LEFT_DISPLAY_LOST, RIGHT_CTRL_LOST | RIGHT_DISPLAY_LOST}) {
+        Rig r;
+        r.setBusTimeout(60000);
+        r.lost = lost;
+        r.send(WASHING, 120000);
+        expect("state", r.state, {"Offline"});
+        r.lost = 0;
+        r.send(WASHING, 5000);
+        expect("state", r.state, {"Offline", "Washing, Ø 1400"});
+    }
+    testName = "single registers missing, monitoring on";
+    for (int lost : {int(LEFT_CTRL_LOST), int(LEFT_DISPLAY_LOST), int(RIGHT_DISPLAY_LOST),
+             LEFT_DISPLAY_LOST | RIGHT_DISPLAY_LOST}) {
+        for (uint32_t start : {0u, 0u - 40000u}) {
+            Rig r(start);
+            r.setBusTimeout(60000);
+            r.send(WASHING, 5000);
+            r.lost = lost;
+            r.send(WASHING, 59000);
+            expect("state", r.state, {"Washing, Ø 1400"});
+            r.send(WASHING, 600000);
+            expect("time", r.time, {"1h 45m", " "});
+            expect("state", r.state, {"Washing, Ø 1400", "Offline"});
+            report(std::max(r.longestPause(LEFT), r.longestPause(RIGHT)) >= 659000, "gap not measured");
+
+            // It returns with the current message, without the one from before.
+            r.lost = 0;
+            r.send({1, 0x441, 1, 0x044000}, 4000);
+            expect("time", r.time, {"1h 45m", " ", "1h 44m"});
+            expect("state", r.state, {"Washing, Ø 1400", "Offline", "Rinsing, Ø 1400"});
+        }
+    }
+    testName = "right control register no longer sent, monitoring on";
+    {
+        Rig r;
+        r.setBusTimeout(60000);
+        r.send(WASHING, 5000);
+        r.lost = RIGHT_CTRL_LOST;
+        r.send(WASHING, 200000);
+        expect("state", r.state, {"Washing, Ø 1400"});
+    }
+    testName = "silent for longer than millis() can count";
+    {
+        Rig r;
+        r.setBusTimeout(60000);
+        r.send(WASHING, 5000);
+        r.idle(120000);
+        r.now += 0u - 150000; // the overflow is 30 s later
+        r.idle(60000);
+        expect("state", r.state, {"Washing, Ø 1400", "Offline"});
+        report(r.longestPause(LEFT) >= 0u - 60000, "gap shrinks");
+        r.send(WASHING, 5000);
+        expect("state", r.state, {"Washing, Ø 1400", "Offline", "Washing, Ø 1400"});
     }
 }
 
@@ -393,6 +617,8 @@ int main() {
     testTexts();
     testTransitions();
     testBlinking();
+    testChangeWhileBlinking();
+    testAlternating();
     testDelayedStart();
     testNoise();
     testBusTimeout();

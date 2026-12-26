@@ -14,9 +14,11 @@ An ESP8266 (D1 mini) listens to the serial bus between the controller of the mac
 | State | `miele-novotronic/sensor/state/state` | `Washing, Ø 1400, Short` |
 | Start Delay | `miele-novotronic/sensor/start_delay/state` | `3h 00m` while waiting for a delayed start, otherwise a single space |
 
-- Nothing is published until all required registers have been received. Until then the broker keeps the last retained value.
-- A change is published once it has been stable for 2 seconds (`debounce`). If something goes dark, for example when one program step follows another, it takes up to 4 seconds. Blinking LEDs are reported as lit.
+- Nothing is published until all required registers have been received. Until then the broker keeps the last retained value (exception: `bus_timeout`, see below).
+- A change is published once it has been stable for 2 seconds (`debounce`). If something goes dark, for example when one program step follows another, it takes up to 4 seconds. If a text keeps changing faster than that, the current one is published at most every 10 seconds (5 times `debounce`).
+- Blinking LEDs and digits are reported as lit, and `---` alternating with the time as `Fault`. With the default this covers dark phases, or a time in between, of up to 1 second, and of up to 3 seconds if the lit phases last at least 1 second. `debounce` can be set to `500ms` up to `10s` next to `bus_timeout`, but a shorter time also shortens these limits: with `500ms`, a LED that blinks once in 2 seconds changes State every time.
 - State starts with `Door open` (display off), `Fault`, `Delayed start`, `Ready` or the lit program LEDs. That a dark display means an open door is an assumption in the code: the machine may also show this when it is switched off.
+- The LED for soaking is not reported. According to an old comment in the code it is bit `0x200` of the right display register, but this has not been verified. If no other program LED is lit at the same time, State is `Ready` while soaking.
 
 ## Safety
 
@@ -64,7 +66,7 @@ Requires ESPHome 2026.12.2 or newer; this is the only version it was built with.
 
 ## Detecting a silent bus
 
-If the bus falls silent, for example because the machine is switched off or a wire comes loose, the last state is kept. With `bus_timeout`, State changes to `Offline` instead. This is off by default: it is not known whether the machine repeats its registers all the time or only sends changes. In the latter case a long program step would be reported as `Offline`.
+If the bus falls silent, for example because the machine is switched off or a wire comes loose, the last state is kept. With `bus_timeout`, State changes to `Offline` instead, also if the bus is already silent when the ESP starts. It is enough that one of the three registers needed for decoding is missing: both registers of the left driver and the display register of the right one. This is off by default: it is not known whether the machine repeats all of them all the time. If it pauses during a long program step, that step would be reported as `Offline`.
 
 To find out, uncomment `logger:` in `miele-novotronic.yaml` and subscribe to `miele-novotronic/debug`:
 
@@ -75,10 +77,12 @@ mosquitto_sub -h mqtt.local -t miele-novotronic/debug
 Once a minute the log contains the longest pause since the start:
 
 ```
-Longest pause of the bus so far: left 40 ms, right 40 ms (frames: 12345, 12345)
+Longest pause of the bus so far: left display 40 ms, left ctrl 40 ms, right display 40 ms (frames: 12345, 12345, 12345)
 ```
 
-Let it run through some complete programs, including the time before the start, rinse hold and the time after the end. If the pause always stays in the range of seconds, set `bus_timeout` to several times that value, but at least `10s`. If it reaches minutes, leave it off.
+Let it run through some complete programs, including the time before the start, rinse hold and the time after the end. If all three pauses always stay in the range of seconds, set `bus_timeout` to several times the longest one, but at least `10s`. If one of them reaches minutes, leave it off.
+
+If a number of frames stays at 0, neither a time nor a state is published. Either the wiring or the signal is not right, or the machine does not repeat this register: a value is only accepted after it has been received three times in a row, so a machine that sends every change only once cannot be read with this firmware.
 
 The log also shows the raw registers whenever they change.
 

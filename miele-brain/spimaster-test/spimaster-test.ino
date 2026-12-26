@@ -17,8 +17,10 @@
 const int leftSelectPin = 10;
 const int rightSelectPin = 9;
 
-// The clock and the pauses are assumptions, they have not been measured at the machine.
-const SPISettings settings(50000, MSBFIRST, SPI_MODE0);
+// The clock and the pauses are assumptions, they have not been measured at the machine. 125 kHz is the slowest clock
+// that the SPI of the Uno can generate. It is high for only 4 us: if the ESP8266 reacts later, it misses the clock
+// and drops the frame. So lost frames on the bench do not have to be an error of the firmware.
+const SPISettings settings(125000, MSBFIRST, SPI_MODE0);
 const int framePause = 1; // ms
 const int cyclePause = 20; // ms
 
